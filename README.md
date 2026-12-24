@@ -2,7 +2,7 @@
 
 An interactive web app that explains monitor dimensions, aspect ratios, resolutions, and the confusing "p" vs "K" terminology.
 
-**[🚀 Live Demo](https://monitor-explorer.surge.sh)**
+**[🚀 Live Demo](https://monitor-explainer.surge.sh)**
 
 ## Features
 
