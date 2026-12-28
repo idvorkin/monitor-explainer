@@ -84,11 +84,21 @@ const heightBands: { label: string; min: number; max: number }[] = [
   { label: '~21" tall', min: 20, max: Infinity },
 ]
 
+// A monitor on the canvas. Its own id keeps its place and rotation when others are
+// removed, and keeps duplicates of the same model independent.
+interface Entry {
+  id: string
+  monitor: Monitor
+}
+
+let entryCount = 0
+const newEntry = (monitor: Monitor): Entry => ({ id: `${monitor.name}-${entryCount++}`, monitor })
+
 type ViewMode = 'height' | 'resolution' | 'overlay'
 
 function App() {
-  const [selectedMonitors, setSelectedMonitors] = useState<Monitor[]>(
-    monitors.filter(m => defaultSelectionNames.includes(m.name))
+  const [entries, setEntries] = useState<Entry[]>(() =>
+    monitors.filter(m => defaultSelectionNames.includes(m.name)).map(newEntry)
   )
   const [viewMode, setViewMode] = useState<ViewMode>('height')
 
@@ -105,15 +115,14 @@ function App() {
   const [draggingMonitor, setDraggingMonitor] = useState<string | null>(null)
   const [monitorDragStart, setMonitorDragStart] = useState({ x: 0, y: 0 })
 
+  // Always adds (duplicates are allowed)
   const toggleMonitor = (monitor: Monitor) => {
-    setSelectedMonitors(prev => {
-      // Always add monitor (allow duplicates)
-      return [...prev, monitor]
-    })
+    const entry = newEntry(monitor)
+    setEntries(prev => [...prev, entry])
   }
 
-  const removeMonitor = (index: number) => {
-    setSelectedMonitors(prev => prev.filter((_, i) => i !== index))
+  const removeMonitor = (id: string) => {
+    setEntries(prev => prev.filter(entry => entry.id !== id))
   }
 
   // Zoom handler
@@ -166,42 +175,29 @@ function App() {
   const handleMonitorMouseDown = (e: React.MouseEvent, monitorId: string) => {
     e.stopPropagation() // Prevent canvas pan
     setDraggingMonitor(monitorId)
-    const svgRect = (e.currentTarget as SVGElement).ownerSVGElement?.getBoundingClientRect()
-    if (svgRect) {
-      setMonitorDragStart({ x: e.clientX, y: e.clientY })
-    }
+    // Measured from the offset the drag starts at, so a snap can be pulled out of
+    // however slowly the mouse moves
+    const offset = monitorPositions[monitorId] || { x: 0, y: 0 }
+    setMonitorDragStart({ x: e.clientX - offset.x * zoom, y: e.clientY - offset.y * zoom })
   }
 
   const handleMonitorMouseMove = (e: React.MouseEvent) => {
-    if (!draggingMonitor) return
+    const dragged = entries.find(entry => entry.id === draggingMonitor)
+    if (!dragged) return
 
-    const deltaX = (e.clientX - monitorDragStart.x) / zoom
-    const deltaY = (e.clientY - monitorDragStart.y) / zoom
-
-    let newX = (monitorPositions[draggingMonitor]?.x || 0) + deltaX
-    let newY = (monitorPositions[draggingMonitor]?.y || 0) + deltaY
+    // Snapping compares places on the canvas: a monitor's slot plus its offset
+    const slot = slots[dragged.id]
+    let newX = slot.x + (e.clientX - monitorDragStart.x) / zoom
+    let newY = slot.y + (e.clientY - monitorDragStart.y) / zoom
+    const { width: draggedWidth, height: draggedHeight } = footprintOf(dragged)
 
     // Snapping logic - snap to other monitors within 10px threshold
     const snapThreshold = 10
-    selectedMonitors.forEach((monitor, index) => {
-      const monitorId = `${monitor.name}-${index}`
-      if (monitorId === draggingMonitor) return
+    entries.forEach(other => {
+      if (other.id === dragged.id) return
 
-      const otherPos = monitorPositions[monitorId] || { x: 0, y: 0 }
-      const otherRotation = monitorRotations[monitorId] || 0
-      const draggedMonitor = selectedMonitors.find((_, i) => `${selectedMonitors[i].name}-${i}` === draggingMonitor)
-      if (!draggedMonitor) return
-
-      const draggedRotation = monitorRotations[draggingMonitor] || 0
-
-      // Get rotated dimensions
-      const otherDims = getRotatedDimensions(monitor.width * scale, monitor.height * scale, otherRotation)
-      const draggedDims = getRotatedDimensions(draggedMonitor.width * scale, draggedMonitor.height * scale, draggedRotation)
-
-      const otherWidth = otherDims.width
-      const otherHeight = otherDims.height
-      const draggedWidth = draggedDims.width
-      const draggedHeight = draggedDims.height
+      const otherPos = placeOf(other.id)
+      const { width: otherWidth, height: otherHeight } = footprintOf(other)
 
       // Snap horizontal (right edge to left edge, or left edge to right edge)
       if (Math.abs((newX + draggedWidth) - otherPos.x) < snapThreshold) {
@@ -230,10 +226,8 @@ function App() {
 
     setMonitorPositions(prev => ({
       ...prev,
-      [draggingMonitor]: { x: newX, y: newY }
+      [dragged.id]: { x: newX - slot.x, y: newY - slot.y }
     }))
-
-    setMonitorDragStart({ x: e.clientX, y: e.clientY })
   }
 
   const handleMonitorMouseUp = () => {
@@ -244,31 +238,26 @@ function App() {
   const maxWidth = Math.max(...monitors.map(m => m.width))
   const scale = 600 / maxWidth // pixels per inch
 
-  // One entry per selected monitor; the index keeps duplicates of the same
-  // model independently draggable
-  const entries = selectedMonitors.map((monitor, index) => ({
-    monitor,
-    index,
-    id: `${monitor.name}-${index}`,
-  }))
-  type Entry = (typeof entries)[number]
-
   // Space a monitor occupies on the canvas, after any rotation
   const footprintOf = (entry: Entry) =>
     getRotatedDimensions(entry.monitor.width * scale, entry.monitor.height * scale, monitorRotations[entry.id] || 0)
 
-  // Draw one monitor so that its rotated footprint starts at (footprintX, footprintY).
+  // Where a monitor is on the canvas: its slot in the layout plus how far it was dragged
+  const placeOf = (id: string) => {
+    const offset = monitorPositions[id] || { x: 0, y: 0 }
+    return { x: slots[id].x + offset.x, y: slots[id].y + offset.y }
+  }
+
+  // Draw one monitor so that its rotated footprint starts at its place.
   // The rect is centred on the footprint centre and rotated about that same point,
   // which keeps portrait and near-square panels aligned with their own labels.
-  const renderMonitor = (entry: Entry, footprintX: number, footprintY: number, opacity: number, showDetails: boolean) => {
-    const { monitor, index, id } = entry
+  const renderMonitor = (entry: Entry, opacity: number, showDetails: boolean) => {
+    const { monitor, id } = entry
     const baseRectWidth = monitor.width * scale
     const baseRectHeight = monitor.height * scale
     const rotation = monitorRotations[id] || 0
     const footprint = footprintOf(entry)
-    const position = monitorPositions[id] || { x: 0, y: 0 }
-    const finalX = footprintX + position.x
-    const finalY = footprintY + position.y
+    const { x: finalX, y: finalY } = placeOf(id)
     const centerX = finalX + footprint.width / 2
     const centerY = finalY + footprint.height / 2
 
@@ -336,7 +325,7 @@ function App() {
           style={{ cursor: 'pointer' }}
           onClick={(e) => {
             e.stopPropagation()
-            removeMonitor(index)
+            removeMonitor(id)
           }}
         >
           <circle cx={finalX + footprint.width - 10} cy={finalY + 10} r="8" fill="#ef4444" stroke="white" strokeWidth="1" />
@@ -378,6 +367,22 @@ function App() {
       nextGroupY += Math.max(...group.entries.map(e => footprintOf(e).height)) + 40
       return { ...group, y }
     })
+
+  // Each monitor's slot in the layout, before any dragging
+  const slots: Record<string, { x: number; y: number }> = {}
+  if (viewMode === 'overlay') {
+    entries.forEach(entry => {
+      slots[entry.id] = { x: 50, y: 50 }
+    })
+  } else {
+    groups.forEach(group => {
+      let x = 20
+      group.entries.forEach(entry => {
+        slots[entry.id] = { x, y: group.y }
+        x += footprintOf(entry).width + 20
+      })
+    })
+  }
 
   const contentBottom =
     viewMode === 'overlay'
@@ -577,15 +582,15 @@ function App() {
             </div>
           </div>
 
-          {selectedMonitors.length > 0 && (
+          {entries.length > 0 && (
             <div className="selected-monitors-list">
-              <p>Selected ({selectedMonitors.length}):</p>
+              <p>Selected ({entries.length}):</p>
               <div className="selected-chips">
-                {selectedMonitors.map((monitor, index) => (
+                {entries.map(({ id, monitor }) => (
                   <button
-                    key={`${monitor.name}-${index}`}
+                    key={id}
                     className="selected-chip"
-                    onClick={() => removeMonitor(index)}
+                    onClick={() => removeMonitor(id)}
                     title="Click to remove"
                   >
                     {monitor.name} ×
@@ -627,25 +632,18 @@ function App() {
             >
               {/* Dynamic grouping based on view mode */}
               {viewMode === 'overlay'
-                ? entries.map(entry => renderMonitor(entry, 50, 50, 0.4, false))
-                : groups.map(group => {
-                    let xOffset = 20
-                    return (
-                      <g key={group.label}>
-                        {/* Group label, above the row so monitors can't cover it */}
-                        <text x="10" y={group.y - 6} fontSize="12" fill="#666">
-                          {group.label}
-                        </text>
+                ? entries.map(entry => renderMonitor(entry, 0.4, false))
+                : groups.map(group => (
+                    <g key={group.label}>
+                      {/* Group label, above the row so monitors can't cover it */}
+                      <text x="10" y={group.y - 6} fontSize="12" fill="#666">
+                        {group.label}
+                      </text>
 
-                        {/* Monitors in this group */}
-                        {group.entries.map(entry => {
-                          const rect = renderMonitor(entry, xOffset, group.y, 0.7, true)
-                          xOffset += footprintOf(entry).width + 20
-                          return rect
-                        })}
-                      </g>
-                    )
-                  })}
+                      {/* Monitors in this group */}
+                      {group.entries.map(entry => renderMonitor(entry, 0.7, true))}
+                    </g>
+                  ))}
 
               {/* Legend */}
               <g transform={`translate(10, ${legendY})`}>
